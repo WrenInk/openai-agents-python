@@ -100,6 +100,7 @@ from .items import (
     run_items_to_input_items,
     strip_internal_input_item_metadata,
 )
+from .live_input import DistributedConsumer
 from .oai_conversation import OpenAIServerConversationTracker
 from .run_cancellation import _raise_if_stopped
 from .run_steps import (
@@ -246,6 +247,9 @@ async def admit_pending_input(
     admission_items = [InputItem(agent=agent, raw_item=item) for item in pending_input]
     if input_queue is not None and server_conversation_tracker is not None:
         live = {id(raw) for _, raw in input_queue._in_flight}
+        server_conversation_tracker.distinct_live_receipts = isinstance(
+            input_queue, DistributedConsumer
+        )
         server_conversation_tracker.live_input_ids = {
             item.input_id
             for item, raw in zip(admission_items, checked_input, strict=True)
@@ -260,6 +264,8 @@ async def admit_pending_input(
             )
             if input_queue is not None:
                 input_queue._saved = len(input_queue._in_flight)
+                if isinstance(input_queue, DistributedConsumer):
+                    input_queue.session_saved()
         generated_items.extend(admission_items)
         session_items.extend(admission_items)
         if server_conversation_tracker is None:

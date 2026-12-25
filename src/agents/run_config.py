@@ -32,6 +32,7 @@ from .models.interface import Model, ModelProvider
 from .models.multi_provider import MultiProvider
 from .run_context import TContext
 from .run_error_handlers import RunErrorHandlers
+from .run_input_queue import DistributedRunInputQueue, RunInputMessage, RunInputRecovery
 from .tracing import TracingConfig
 from .util._types import MaybeAwaitable
 
@@ -360,7 +361,7 @@ class SandboxRunConfig:
             )
 
 
-class RunInputQueue:
+class LocalRunInputQueue:
     """Collect live user messages for one active run on the current event loop.
 
     Pass the queue as ``RunConfig(input_queue=updates)``. Call ``updates.add_input(text)``
@@ -459,6 +460,9 @@ class RunInputQueue:
         messages = self._messages
         self._messages = []
         return messages
+
+
+RunInputQueue = LocalRunInputQueue
 
 
 @contextmanager
@@ -695,8 +699,9 @@ class RunConfig:
     does not change model input, result input, or checks after a handoff or on resume.
     """
 
-    input_queue: RunInputQueue | None = None
-    """Optional queue for live user messages. Pass one queue per active run."""
+    input_queue: LocalRunInputQueue | DistributedRunInputQueue | None = None
+    """Optional queue for live user messages. Pass one queue per active run.
+    Wrap distributed streaming and event consumption in an async queue.consumer() context."""
 
     if TYPE_CHECKING:
 
@@ -731,7 +736,7 @@ class RunConfig:
             ) = None,
             run_handoff_input_guardrails: bool = False,
             input_guardrail_input_format: Literal["preserve", "input_items"] | None = None,
-            input_queue: RunInputQueue | None = None,
+            input_queue: LocalRunInputQueue | DistributedRunInputQueue | None = None,
         ) -> None: ...
 
     def __post_init__(self) -> None:
@@ -739,8 +744,12 @@ class RunConfig:
             raise ValueError(
                 "input_guardrail_input_format must be 'preserve', 'input_items', or None"
             )
-        if self.input_queue is not None and not isinstance(self.input_queue, RunInputQueue):
-            raise TypeError("input_queue must be a RunInputQueue or None")
+        if self.input_queue is not None and not isinstance(
+            self.input_queue, (LocalRunInputQueue, DistributedRunInputQueue)
+        ):
+            raise TypeError(
+                "input_queue must be a LocalRunInputQueue, DistributedRunInputQueue or None"
+            )
         if not isinstance(self.run_handoff_input_guardrails, bool):
             raise ValueError("run_handoff_input_guardrails must be a bool")
         if self.tool_name_collision_policy not in ("warn", "error"):
@@ -832,6 +841,10 @@ __all__ = [
     "OutputGuardrailBlockedMessageFormatter",
     "ReasoningItemIdPolicy",
     "RunConfig",
+    "DistributedRunInputQueue",
+    "RunInputMessage",
+    "RunInputRecovery",
+    "LocalRunInputQueue",
     "RunInputQueue",
     "RunOptions",
     "SandboxArchiveLimits",

@@ -184,6 +184,7 @@ from .items import (
     reconcile_nested_history_owned_input_after_rewrite,
     run_items_to_input_items,
 )
+from .live_input import DistributedConsumer
 from .model_retry import (
     _ModelSteered,
     _StreamAttemptSkipped,
@@ -716,11 +717,20 @@ async def check_pending_input(
 ) -> _PreparedTurn | None:
     """Check pending input before a required turn or before reopening an answer."""
     require_live_input = completed_turn is not None
-    if completed_turn is not None:
-        current_turn, output_results = completed_turn
-        if queue is None or not queue._messages:
+    if (
+        completed_turn is not None
+        and run_state._max_turns is not None
+        and completed_turn[0] >= run_state._max_turns
+    ):
+        return None
+    if isinstance(queue, DistributedConsumer):
+        await queue.prepare(initial=False)
+        if isinstance(guardrail_sink, RunResultStreaming) and guardrail_sink._cancel_mode != "none":
             return None
-        if run_state._max_turns is not None and current_turn >= run_state._max_turns:
+        _raise_if_stopped()
+    if completed_turn is not None:
+        _, output_results = completed_turn
+        if queue is None or not queue._messages:
             return None
         if isinstance(guardrail_sink, RunResultStreaming):
             await _wait_for_streamed_input_checks(guardrail_sink)
@@ -808,10 +818,21 @@ async def check_pending_input(
                 if isinstance(guardrail_sink, list)
                 else guardrail_sink.input_guardrail_results
             )
-        if not messages or model is None or model.get_live_input_mode() != "defer":
+        if not messages or model is None:
             break
-        # The receiver changed while guardrails ran. Keep live text queued
-        # and recheck any separately staged input on its own.
+        eligible = model.get_live_input_mode() != "defer"
+        if eligible and isinstance(queue, DistributedConsumer):
+            _raise_if_stopped()
+            eligible = await queue.reserve_batch(model)
+            _raise_if_stopped()
+            if (
+                isinstance(guardrail_sink, RunResultStreaming)
+                and guardrail_sink._cancel_mode != "none"
+            ):
+                return None if require_live_input else turn
+        if eligible:
+            break
+        # Recheck staged input alone if the receiver changed during checks or storage I/O.
         messages = []
     if queue is not None and messages:
         _raise_if_stopped()
@@ -822,6 +843,8 @@ async def check_pending_input(
             raw = run_state._pending_input[-1]
             checked_input.append(raw)
             queue._in_flight.append((text, raw))
+        if isinstance(queue, DistributedConsumer):
+            queue.bind_batch()
         # Producers may have appended more messages during the checks.
         del queue._messages[: len(messages)]
     return turn
@@ -1601,6 +1624,8 @@ async def start_streaming(
             streamed_result._original_input_for_persistence = []
             streamed_result._stream_input_persisted = True
         else:
+            if isinstance(input_queue, DistributedConsumer):
+                steer = await input_queue.prepare(initial=True)
             server_manages_conversation = server_conversation_tracker is not None
             prepared_input, session_items_snapshot = await prepare_input_with_session(
                 starting_input,
@@ -1746,10 +1771,10 @@ async def start_streaming(
         nonlocal steer
         if run_state is None:
             return None
-        # A steer during admission can still supersede this prepared turn.
+        # Capture the local signal before admission, which can supersede it.
         if after_answer and input_queue is not None:
             steer = input_queue._steering
-        return await check_pending_input(
+        prepared = await check_pending_input(
             current_bindings,
             run_config,
             run_state,
@@ -1766,6 +1791,9 @@ async def start_streaming(
             if after_answer
             else None,
         )
+        if isinstance(input_queue, DistributedConsumer):
+            steer = input_queue._steering
+        return prepared
 
     prepared_followup: _PreparedTurn | None = None
     initial_request = not is_resumed_state
@@ -2445,12 +2473,17 @@ async def start_streaming(
                         error_handlers=error_handlers,
                         agent_span=current_span,
                         on_response_accepted=_commit_server_response,
+                        distributed=input_queue
+                        if isinstance(input_queue, DistributedConsumer)
+                        else None,
                         on_model_dispatch=_commit_model_turn,
                         on_response_hooks_started=_mark_response_hooks_started,
                         run_state=run_state,
                         on_tool_execution_error=partial_tool_results.append,
                     )
                 except _ModelSteered as change:
+                    if isinstance(input_queue, DistributedConsumer):
+                        await input_queue.stop_watcher()
                     if not change.dispatched:
                         current_turn -= 1
                         streamed_result.current_turn = current_turn
@@ -2570,6 +2603,10 @@ async def start_streaming(
                             turn_usage_delta(context_wrapper.usage),
                         )
                         current_turn_span.finish(reset_current=True)
+                    if isinstance(input_queue, DistributedConsumer):
+                        # Acceptance and steering already checked the watcher. On other exits
+                        # join it before returning control and preserve the turn's failure.
+                        await input_queue.stop_watcher(raise_on_failure=False)
                 logger.debug(
                     "Turn %s complete, next_step type=%s",
                     current_turn,
@@ -2987,8 +3024,11 @@ def _steering_signal(
     tracker: OpenAIServerConversationTracker | None,
     settings: ModelSettings,
     prompt: ResponsePromptParam | None,
+    distributed: DistributedConsumer | None,
 ) -> asyncio.Future[None] | None:
     """Only abandon a request if the previous history can safely be reused."""
+    if distributed is not None and (failure := distributed.failed_watch_signal()) is not None:
+        return failure
     if (
         signal is None
         or model.get_live_input_mode() != "steer"
@@ -3292,6 +3332,7 @@ async def run_single_turn_streamed(
     on_tool_execution_error: Callable[[SingleStepResult], None] | None = None,
     on_model_dispatch: Callable[[bool], None] | None = None,
     steer: asyncio.Future[None] | None = None,
+    distributed: DistributedConsumer | None = None,
     prepared_turn: _PreparedTurn | None = None,
 ) -> SingleStepResult:
     """Run a single streamed turn and emit events as results arrive."""
@@ -3416,6 +3457,7 @@ async def run_single_turn_streamed(
             server_conversation_tracker,
             settings if settings is not None else model_settings,
             prompt_config,
+            distributed,
         )
         return steer
 
@@ -3450,6 +3492,10 @@ async def run_single_turn_streamed(
         except Exception as error:
             streamed_result._record_run_loop_failure(error, "input_guardrail")
             raise
+
+    if distributed is not None:
+        await distributed.watch(get_steer() is not None)
+        _raise_if_stopped()
 
     previous_response_id = (
         server_conversation_tracker.previous_response_id
@@ -3766,6 +3812,9 @@ async def run_single_turn_streamed(
         response_accepted = on_response_accepted(final_response, None)
 
     has_function_calls = False
+    if distributed is not None:
+        await distributed.accepted()
+        _raise_if_stopped()
 
     async def after_invocation_validation(
         processed_response: ProcessedResponse | None,
@@ -3876,6 +3925,7 @@ async def run_single_turn(
     on_model_dispatch: Callable[[bool], None] | None = None,
     pending_server_items: list[RunItem] | None = None,
     steer: asyncio.Future[None] | None = None,
+    distributed: DistributedConsumer | None = None,
     prepared_turn: _PreparedTurn | None = None,
 ) -> SingleStepResult | _ModelSteered:
     """Run a single non-streaming turn of the agent loop."""
@@ -3924,6 +3974,7 @@ async def run_single_turn(
             session_items_to_rewind=session_items_to_rewind,
             prompt_cache_key_resolver=prompt_cache_key_resolver,
             steer=steer,
+            distributed=distributed,
             model=turn.model,
             input_history=generated_items,
             defer_llm_end_hooks=True,
@@ -3932,6 +3983,8 @@ async def run_single_turn(
             reasoning_item_id_policy=reasoning_item_id_policy,
         )
     except _ModelSteered as change:
+        if distributed is not None:
+            await distributed.stop_watcher()
         # Allow the runner's parallel input guardrails to settle normally.
         return change
 
@@ -3940,6 +3993,10 @@ async def run_single_turn(
     response_accepted = False
     if on_response_accepted is not None:
         response_accepted = on_response_accepted(new_response, None)
+
+    if distributed is not None:
+        await distributed.accepted()
+        _raise_if_stopped()
 
     async def after_invocation_validation(
         _processed_response: ProcessedResponse | None,
@@ -4011,6 +4068,7 @@ async def get_new_response(
     check_input: Callable[[list[TResponseInputItem]], Awaitable[None]] | None = None,
     on_model_dispatch: Callable[[bool], None] | None = None,
     steer: asyncio.Future[None] | None = None,
+    distributed: DistributedConsumer | None = None,
     model: Model | None = None,
     input_history: list[RunItem] | None = None,
 ) -> ModelResponse:
@@ -4059,6 +4117,7 @@ async def get_new_response(
             server_conversation_tracker,
             settings if settings is not None else model_settings,
             prompt_config,
+            distributed,
         )
         return steer
 
@@ -4069,6 +4128,10 @@ async def get_new_response(
 
     if check_input is not None:
         await check_input(filtered.input)
+
+    if distributed is not None:
+        await distributed.watch(get_steer() is not None)
+        _raise_if_stopped()
 
     previous_response_id = (
         server_conversation_tracker.previous_response_id

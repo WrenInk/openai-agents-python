@@ -4556,3 +4556,15 @@ async def test_take_pending_input_replaces_rejected_live_input(stream: bool) -> 
     assert model.calls[-1].input == [
         {"role": "user", "content": text} for text in ("Start", "Later", "Replacement")
     ]
+
+
+def test_local_queue_preserves_released_imports() -> None:
+    from agents import LocalRunInputQueue
+    from agents.run import LocalRunInputQueue as RunnerQueue
+    from agents.run_config import RunInputQueue as LegacyQueue
+
+    assert RunInputQueue is LocalRunInputQueue is RunnerQueue is LegacyQueue
+    queue = LocalRunInputQueue()
+    assert RunConfig(input_queue=queue).input_queue is queue
+    queue.add_input("Hello")
+    assert queue.take_pending_input() == ["Hello"]
