@@ -1443,6 +1443,10 @@ class TestOpenAIResponsesCompactionSession:
                     TOOL_CALL_SESSION_DESCRIPTION_KEY: "Look up a record.",
                 },
             ),
+            cast(
+                TResponseInputItem,
+                {"type": "function_call_output", "call_id": "call_123", "output": "ok"},
+            ),
         ]
         error = asyncio.CancelledError() if failure == "cancel_add" else RuntimeError(failure)
 
@@ -1498,6 +1502,10 @@ class TestOpenAIResponsesCompactionSession:
                     "arguments": "{}",
                     TOOL_CALL_SESSION_DESCRIPTION_KEY: "Lookup private records.",
                 },
+            ),
+            cast(
+                TResponseInputItem,
+                {"type": "function_call_output", "call_id": "call_123", "output": "ok"},
             ),
         ]
         compacted_items: list[TResponseInputItem] = [
@@ -1562,6 +1570,10 @@ class TestOpenAIResponsesCompactionSession:
                     "arguments": "{}",
                     TOOL_CALL_SESSION_DESCRIPTION_KEY: "Lookup private records.",
                 },
+            ),
+            cast(
+                TResponseInputItem,
+                {"type": "function_call_output", "call_id": "call_123", "output": "ok"},
             ),
         ]
         compacted_items: list[TResponseInputItem] = [
@@ -3155,6 +3167,132 @@ class TestCompactionStripsOrphanedIds:
         stored_items = mock_session.add_items.call_args[0][0]
         assistant_items = [i for i in stored_items if i.get("role") == "assistant"]
         assert assistant_items[0]["id"] == "msg_aaa"
+
+    @pytest.mark.asyncio
+    async def test_manual_compaction_skips_unpaired_function_call_and_preserves_history(
+        self,
+    ) -> None:
+        """Manual run_compaction() must not send or wipe pending function_call items."""
+        underlying = SQLiteSession("manual-orphan-fc", ":memory:")
+        initial_items: list[TResponseInputItem] = [
+            cast(TResponseInputItem, {"role": "user", "content": "Run two tools."}),
+            cast(
+                TResponseInputItem,
+                {
+                    "id": "fc_1",
+                    "type": "function_call",
+                    "status": "completed",
+                    "call_id": "call_1",
+                    "name": "read_file",
+                    "arguments": '{"p":"a"}',
+                },
+            ),
+            cast(
+                TResponseInputItem,
+                {
+                    "id": "fc_2",
+                    "type": "function_call",
+                    "status": "completed",
+                    "call_id": "call_2",
+                    "name": "write_file",
+                    "arguments": '{"p":"b"}',
+                },
+            ),
+            cast(
+                TResponseInputItem,
+                {"type": "function_call_output", "call_id": "call_1", "output": "ok"},
+            ),
+        ]
+        await underlying.add_items(initial_items)
+
+        mock_client = MagicMock()
+        mock_client.responses.compact = AsyncMock(
+            return_value=SimpleNamespace(
+                output=[{"id": "cmp_1", "type": "compaction", "encrypted_content": "enc_1"}],
+                usage=None,
+            )
+        )
+        session = OpenAIResponsesCompactionSession(
+            session_id="manual-orphan-fc",
+            underlying_session=underlying,
+            client=mock_client,
+            model="gpt-5.4",
+            compaction_mode="input",
+            should_trigger_compaction=lambda ctx: True,
+        )
+
+        await session.run_compaction({"compaction_mode": "input", "force": True})
+
+        mock_client.responses.compact.assert_not_awaited()
+        assert await underlying.get_items() == initial_items
+
+        # Once the pending output arrives, manual compaction proceeds normally.
+        await session.add_items(
+            [
+                cast(
+                    TResponseInputItem,
+                    {"type": "function_call_output", "call_id": "call_2", "output": "done"},
+                )
+            ]
+        )
+        await session.run_compaction({"compaction_mode": "input", "force": True})
+        mock_client.responses.compact.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_manual_compaction_skips_pending_mcp_approval_request(self) -> None:
+        """Manual run_compaction() must not wipe an unanswered hosted MCP approval request."""
+        underlying = SQLiteSession("manual-pending-mcp", ":memory:")
+        initial_items: list[TResponseInputItem] = [
+            cast(TResponseInputItem, {"role": "user", "content": "Run hosted MCP tool."}),
+            cast(
+                TResponseInputItem,
+                {
+                    "id": "mcpr_1",
+                    "type": "mcp_approval_request",
+                    "server_label": "github",
+                    "name": "create_issue",
+                    "arguments": "{}",
+                },
+            ),
+        ]
+        await underlying.add_items(initial_items)
+
+        mock_client = MagicMock()
+        mock_client.responses.compact = AsyncMock(
+            return_value=SimpleNamespace(
+                output=[{"id": "cmp_1", "type": "compaction", "encrypted_content": "enc_1"}],
+                usage=None,
+            )
+        )
+        session = OpenAIResponsesCompactionSession(
+            session_id="manual-pending-mcp",
+            underlying_session=underlying,
+            client=mock_client,
+            model="gpt-5.4",
+            compaction_mode="input",
+            should_trigger_compaction=lambda ctx: True,
+        )
+
+        await session.run_compaction({"compaction_mode": "input", "force": True})
+
+        mock_client.responses.compact.assert_not_awaited()
+        assert await underlying.get_items() == initial_items
+
+        # Once the matching approval response is stored, manual compaction succeeds.
+        await session.add_items(
+            [
+                cast(
+                    TResponseInputItem,
+                    {
+                        "type": "mcp_approval_response",
+                        "approval_request_id": "mcpr_1",
+                        "approve": True,
+                    },
+                )
+            ]
+        )
+        await session.run_compaction({"compaction_mode": "input", "force": True})
+        mock_client.responses.compact.assert_awaited_once()
 
 
 class TestTypeGuard:
